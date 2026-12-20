@@ -3,8 +3,10 @@ import { allReferencedKeys, deleteFile, difference, extractKeys, keysOfCategorie
 import { checkPassword, hashPassword, randomId, safeEqual, sign, verify } from './crypto.js'
 
 const SESSION_COOKIE = 'od_session'
+const VIEWER_COOKIE = 'od_viewer'
 const SESSION_DAYS = 30
-const SETTING_KEYS = ['site', 'theme', 'home']
+// boot: 첫 화면(로딩 화면)에 쓸 색·사이트 이름. 관리자 화면이 디자인에 맞춰 자동으로 저장해요.
+const SETTING_KEYS = ['site', 'theme', 'home', 'boot']
 // 카테고리 페이지 종류: posts(일반 게시판) · thread(타임라인 타래). 새 종류는 여기에 추가해요.
 const PAGE_TYPES = ['posts', 'thread', 'pair', 'rp']
 const MAX_SETTING_BYTES = 512 * 1024
@@ -32,13 +34,72 @@ export default {
       if (url.pathname.startsWith('/files/')) {
         return await serveFile(request, env, url)
       }
-      return env.ASSETS.fetch(request)
+      return await servePage(request, env)
     } catch (err) {
       const status = err.status || 500
       if (status === 500) console.error(err)
       return json({ error: err.message || '서버 오류가 발생했어요.' }, status)
     }
   },
+}
+
+/* ------------------------------------------------------------------ */
+/* 페이지(HTML): 로딩 화면이 처음부터 사이트 색으로 보이게                        */
+/* ------------------------------------------------------------------ */
+
+// 서버가 뜰 때마다 데이터베이스를 읽지 않게 1분 동안 기억해요.
+let bootCache = { at: 0, value: null }
+async function readBoot(env) {
+  if (Date.now() - bootCache.at < 60_000) return bootCache.value
+  let value = null
+  try {
+    await ensureSchema(env.DB)
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = 'boot'").first()
+    value = parseJson(row?.value, null)
+  } catch {
+    value = null
+  }
+  bootCache = { at: Date.now(), value }
+  return value
+}
+
+const COLOR_RE = /^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\))$/i
+function cleanBoot(b) {
+  if (!b || typeof b !== 'object') return null
+  const pal = (p) => {
+    const out = {}
+    for (const k of ['bg', 'accent', 'onAccent', 'text', 'textSub', 'surface']) if (COLOR_RE.test(String(p?.[k] || ''))) out[k] = p[k]
+    return out
+  }
+  return {
+    mode: ['auto', 'light', 'dark'].includes(b.mode) ? b.mode : 'auto',
+    allowToggle: b.allowToggle !== false,
+    light: pal(b.light),
+    dark: pal(b.dark),
+    title: typeof b.title === 'string' ? b.title.slice(0, 120) : '',
+  }
+}
+
+async function servePage(request, env) {
+  if (request.method !== 'GET' || !env.DB) return env.ASSETS.fetch(request)
+  // 조건부 요청(304)을 받으면 예전 색이 담긴 HTML이 그대로 쓰여서, 늘 새로 받아요.
+  const headers = new Headers(request.headers)
+  headers.delete('if-none-match')
+  headers.delete('if-modified-since')
+  const res = await env.ASSETS.fetch(new Request(request.url, { method: 'GET', headers }))
+  if (!(res.headers.get('content-type') || '').includes('text/html')) return res
+  const boot = cleanBoot(await readBoot(env))
+  if (!boot) return res
+  const json = JSON.stringify(boot).replace(/</g, '\\u003c')
+  const out = new HTMLRewriter()
+    .on('head', { element: (el) => el.prepend(`<script>window.__OD_BOOT=${json}</script>`, { html: true }) })
+    .on('title', { element: (el) => boot.title && el.setInnerContent(boot.title) })
+    .transform(res)
+  const h = new Headers(out.headers)
+  h.delete('etag')
+  h.delete('last-modified')
+  h.set('cache-control', 'no-cache')
+  return new Response(out.body, { status: out.status, headers: h })
 }
 
 /* ------------------------------------------------------------------ */
@@ -79,6 +140,10 @@ function clampStr(value, max) {
 function stripHtml(html) {
   return String(html || '')
     .replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')
+    // 각주 표시(*)는 요약에서 빼요. 루비의 작은 글(rt)도 빼고, 글자 꾸밈 태그는 띄어쓰기 없이 지워요. (<b>굵</b>게 → 굵게)
+    .replace(/<sup class="fn"[^>]*>[\s\S]*?<\/sup>/gi, '')
+    .replace(/<(rt|rp)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<\/?(b|i|u|s|em|strong|span|ruby|mark|small|sub|sup|del|ins|code|a|font)\b[^>]*>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(p|div|h[1-6]|li|blockquote)>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
@@ -140,6 +205,38 @@ async function isAdmin(request, env) {
 
 function sessionCookie(value, maxAge) {
   return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`
+}
+
+/* ------------------------------------------------------------------ */
+/* 조회수                                                              */
+/* ------------------------------------------------------------------ */
+
+// 방문자를 알아보는 표시 두 가지: 브라우저 쿠키, 그리고 IP+브라우저 정보를 암호화한 값(IP 원본은 저장하지 않아요).
+// 둘 중 하나라도 이 글을 본 적이 있으면 같은 사람으로 봐요. (쿠키를 지우거나 와이파이가 바뀌어도 한 번만 세게)
+async function viewerKeys(request, env) {
+  let vid = readCookie(request, VIEWER_COOKIE)
+  let setCookie = null
+  if (!vid || !/^[\w-]{8,40}$/.test(vid)) {
+    vid = randomId(12)
+    setCookie = `${VIEWER_COOKIE}=${vid}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${365 * 86400}`
+  }
+  const keys = [`c:${vid}`]
+  const ip = request.headers.get('cf-connecting-ip')
+  if (ip) keys.push(`n:${(await sign(sessionSecret(env), `viewer:${ip}:${request.headers.get('user-agent') || ''}`)).slice(0, 24)}`)
+  return { keys, setCookie }
+}
+
+// 처음 보는 사람일 때만 조회수를 1 올려요. 관리자는 세지 않고, 본 기록만 남겨서
+// 같은 브라우저로 로그아웃한 채 다시 봐도 세지 않게 해요.
+async function recordView(db, postId, keys, count) {
+  const seen = await db
+    .prepare(`SELECT 1 FROM post_views WHERE post_id = ? AND viewer IN (${keys.map(() => '?').join(', ')}) LIMIT 1`)
+    .bind(postId, ...keys)
+    .first()
+  const now = nowIso()
+  const stmts = keys.map((k) => db.prepare('INSERT OR IGNORE INTO post_views (post_id, viewer, created_at) VALUES (?, ?, ?)').bind(postId, k, now))
+  if (!seen && count) stmts.push(db.prepare('UPDATE posts SET views = views + 1 WHERE id = ?').bind(postId))
+  await db.batch(stmts)
 }
 
 const loginFailures = new Map()
@@ -214,6 +311,7 @@ async function handleApi(request, env, ctx, url) {
       .prepare('INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3')
       .bind(key, text, nowIso())
       .run()
+    if (key === 'boot') bootCache = { at: 0, value: null }
     // 설정에서 빠진 사진(프로필·배너 교체 등)은 다른 곳에서 안 쓰면 지워요.
     ctx.waitUntil(removeUnused(env, difference(beforeKeys, extractKeys(text))))
     return json({ ok: true })
@@ -258,8 +356,10 @@ async function handleApi(request, env, ctx, url) {
     const id = Number(m[1])
     if (method === 'GET') {
       const result = await getPost(db, id, admin, false)
-      if (!admin && !result.locked) ctx.waitUntil(db.prepare('UPDATE posts SET views = views + 1 WHERE id = ?').bind(id).run())
-      return json(result)
+      if (result.locked) return json(result)
+      const viewer = await viewerKeys(request, env)
+      ctx.waitUntil(recordView(db, id, viewer.keys, !admin).catch((err) => console.error('조회수 기록 실패', err)))
+      return json(result, 200, viewer.setCookie ? { 'set-cookie': viewer.setCookie } : {})
     }
     if (method === 'PUT') {
       requireAdmin()
@@ -275,6 +375,7 @@ async function handleApi(request, env, ctx, url) {
       const beforeKeys = await keysOfPosts(db, [id])
       await db.batch([
         db.prepare('DELETE FROM comments WHERE post_id = ? OR post_id IN (SELECT id FROM posts WHERE thread_id = ?)').bind(id, id),
+        db.prepare('DELETE FROM post_views WHERE post_id = ? OR post_id IN (SELECT id FROM posts WHERE thread_id = ?)').bind(id, id),
         db.prepare('DELETE FROM posts WHERE id = ? OR thread_id = ?').bind(id, id),
       ])
       const removed = await removeUnused(env, [...beforeKeys])
@@ -287,8 +388,9 @@ async function handleApi(request, env, ctx, url) {
     const { password } = await readJson(request)
     const row = await db.prepare('SELECT password_hash FROM posts WHERE id = ? AND visibility = ?').bind(id, 'protected').first()
     if (!row || !(await checkPassword(password || '', row.password_hash))) throw new HttpError(403, '비밀번호가 맞지 않아요.')
-    ctx.waitUntil(db.prepare('UPDATE posts SET views = views + 1 WHERE id = ?').bind(id).run())
-    return json(await getPost(db, id, admin, true))
+    const viewer = await viewerKeys(request, env)
+    ctx.waitUntil(recordView(db, id, viewer.keys, !admin).catch((err) => console.error('조회수 기록 실패', err)))
+    return json(await getPost(db, id, admin, true), 200, viewer.setCookie ? { 'set-cookie': viewer.setCookie } : {})
   }
 
   if ((m = path.match(/^\/posts\/(\d+)\/react$/)) && method === 'POST') {
@@ -393,7 +495,8 @@ async function handleApi(request, env, ctx, url) {
 async function readSettings(db) {
   const { results } = await db.prepare('SELECT key, value FROM settings').all()
   const out = {}
-  for (const row of results) out[row.key] = parseJson(row.value, null)
+  // '__'로 시작하는 건 서버가 쓰는 내부 값(표 구조 버전 등)이라 빼요.
+  for (const row of results) if (!row.key.startsWith('__')) out[row.key] = parseJson(row.value, null)
   return out
 }
 
@@ -407,6 +510,7 @@ async function bootstrap(db, admin) {
     site: settings.site || null,
     theme: settings.theme || null,
     home: settings.home || null,
+    boot: settings.boot || null,
     categories,
     stats: { posts: totals?.posts || 0 },
     admin,
@@ -455,6 +559,7 @@ async function saveCategories(db, list) {
     parentKey: c.parentKey != null ? String(c.parentKey) : c.parent_id != null ? String(c.parent_id) : null,
     sort_order: i,
     hidden: c.hidden ? 1 : 0,
+    hide_count: c.hide_count ? 1 : 0,
   }))
 
   const keepIds = prepared.filter((c) => c.id).map((c) => c.id)
@@ -485,8 +590,8 @@ async function saveCategories(db, list) {
     prepared.map((c) => {
       const parentId = c.parentKey && keyToId.has(c.parentKey) && keyToId.get(c.parentKey) !== c.id ? keyToId.get(c.parentKey) : null
       return db
-        .prepare('UPDATE categories SET name = ?, slug = ?, icon = ?, description = ?, list_style = ?, page_type = ?, parent_id = ?, sort_order = ?, hidden = ? WHERE id = ?')
-        .bind(c.name, c.slug, c.icon, c.description, c.list_style, c.page_type, parentId, c.sort_order, c.hidden, c.id)
+        .prepare('UPDATE categories SET name = ?, slug = ?, icon = ?, description = ?, list_style = ?, page_type = ?, parent_id = ?, sort_order = ?, hidden = ?, hide_count = ? WHERE id = ?')
+        .bind(c.name, c.slug, c.icon, c.description, c.list_style, c.page_type, parentId, c.sort_order, c.hidden, c.hide_count, c.id)
     }),
   )
   return removedKeys
@@ -605,7 +710,8 @@ async function listPosts(db, admin, params) {
   const limit = params.get('limit') === 'all' ? 1000 : Math.min(Math.max(Number(params.get('limit')) || 12, 1), 60)
   const page = Math.max(Number(params.get('page')) || 1, 1)
   const sort = params.get('sort') || 'recent'
-  const pinnedFirst = params.get('pinned') !== '0' && sort === 'recent'
+  // 고정 글은 최신순에서 늘 맨 앞에. 오래된 순이어도 pinned=1을 주면 맨 앞에 둬요. (역극 목록)
+  const pinnedFirst = params.get('pinned') === '1' || (params.get('pinned') !== '0' && sort === 'recent')
   let order = 'p.published_at DESC, p.id DESC'
   if (sort === 'oldest') order = 'p.published_at ASC, p.id ASC'
   if (sort === 'views') order = 'p.views DESC, p.published_at DESC'
@@ -694,14 +800,18 @@ async function getPost(db, id, admin, unlocked) {
   }
 
   const vis = admin ? '' : "AND visibility != 'private'"
+  // 이전 글·다음 글은 이 글과 같은 카테고리 안에서만 찾아요. 하위 카테고리 글이면 그 하위 카테고리 안에서만,
+  // 상위 카테고리에 바로 넣은 글이면 그 상위 카테고리 글끼리, 카테고리가 없는 글은 카테고리 없는 글끼리.
+  const sameCat = row.category_id ? 'AND category_id = ?' : 'AND category_id IS NULL'
+  const catBind = row.category_id ? [row.category_id] : []
   const [prev, next, related] = await Promise.all([
     db
-      .prepare(`SELECT id, title FROM posts WHERE type = ? ${vis} AND (published_at < ? OR (published_at = ? AND id < ?)) ORDER BY published_at DESC, id DESC LIMIT 1`)
-      .bind(row.type, row.published_at, row.published_at, id)
+      .prepare(`SELECT id, title FROM posts WHERE type = ? ${sameCat} ${vis} AND (published_at < ? OR (published_at = ? AND id < ?)) ORDER BY published_at DESC, id DESC LIMIT 1`)
+      .bind(row.type, ...catBind, row.published_at, row.published_at, id)
       .first(),
     db
-      .prepare(`SELECT id, title FROM posts WHERE type = ? ${vis} AND (published_at > ? OR (published_at = ? AND id > ?)) ORDER BY published_at ASC, id ASC LIMIT 1`)
-      .bind(row.type, row.published_at, row.published_at, id)
+      .prepare(`SELECT id, title FROM posts WHERE type = ? ${sameCat} ${vis} AND (published_at > ? OR (published_at = ? AND id > ?)) ORDER BY published_at ASC, id ASC LIMIT 1`)
+      .bind(row.type, ...catBind, row.published_at, row.published_at, id)
       .first(),
     row.category_id
       ? db
@@ -954,7 +1064,7 @@ async function serveFile(request, env, url) {
 
 async function exportAll(db) {
   const [settings, categories, posts, comments] = await Promise.all([
-    db.prepare('SELECT key, value FROM settings').all(),
+    db.prepare("SELECT key, value FROM settings WHERE key NOT LIKE '\\_\\_%' ESCAPE '\\'").all(),
     db.prepare('SELECT * FROM categories ORDER BY sort_order').all(),
     db.prepare('SELECT * FROM posts ORDER BY id').all(),
     db.prepare('SELECT * FROM comments ORDER BY id').all(),
@@ -977,13 +1087,14 @@ async function importAll(db, data) {
     db.prepare('DELETE FROM categories'),
     db.prepare('DELETE FROM posts'),
     db.prepare('DELETE FROM comments'),
+    db.prepare('DELETE FROM post_views'),
   ]
   const insert = (table, row, columns) => {
     const cols = columns.filter((c) => c in row)
     return db.prepare(`INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).bind(...cols.map((c) => row[c] ?? null))
   }
   for (const s of data.settings || []) if (SETTING_KEYS.includes(s.key)) stmts.push(insert('settings', s, ['key', 'value']))
-  for (const c of data.categories || []) stmts.push(insert('categories', c, ['id', 'name', 'slug', 'icon', 'description', 'list_style', 'page_type', 'parent_id', 'sort_order', 'hidden', 'config']))
+  for (const c of data.categories || []) stmts.push(insert('categories', c, ['id', 'name', 'slug', 'icon', 'description', 'list_style', 'page_type', 'parent_id', 'sort_order', 'hidden', 'hide_count', 'config']))
   for (const p of data.posts || [])
     stmts.push(
       insert('posts', p, [

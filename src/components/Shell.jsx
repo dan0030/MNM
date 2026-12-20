@@ -39,17 +39,14 @@ export function Shell({ children }) {
         {/* 본문 창을 쓸 땐 상단바 버튼들이 창의 주소줄 안으로 들어가요. */}
         {!useFrame && <TopBar title={title} collapsed={collapsed} onMenu={() => setDrawerOpen(true)} showMenu={nav !== 'bottom'} />}
         <main className={`page ${useFrame ? 'framed' : ''}`} id="main">
-          {useFrame ? (
-            <BrowserFrame path={loc.path + loc.search} showUrl={app.theme.frameBar !== false} onMenu={nav !== 'bottom' ? () => setDrawerOpen(true) : null}>
-              {children}
-            </BrowserFrame>
-          ) : (
-            children
-          )}
+          {/* 창을 켜고 끌 때도 본문이 다시 그려지지 않도록 늘 같은 구조로 감싸요. (관리 화면 입력값이 사라지지 않게) */}
+          <BrowserFrame on={useFrame} path={loc.path + loc.search} showUrl={app.theme.frameBar !== false} onMenu={nav !== 'bottom' ? () => setDrawerOpen(true) : null}>
+            {children}
+          </BrowserFrame>
         </main>
         <Footer />
         {nav !== 'drawer' && <BottomNav path={loc.path} />}
-        <ScrollTopButton />
+        <ScrollButtons />
         {app.toast && (
           <div className="toast" key={app.toast.id} role="status">
             {app.toast.message}
@@ -160,6 +157,9 @@ function Drawer({ open, onClose }) {
   }, [open])
 
   const roots = app.categories.filter((c) => !c.parent_id)
+  // 글 개수: 관리 › 사이트 › 메뉴에서 전체를 끄거나, 관리 › 카테고리에서 카테고리마다 숨길 수 있어요.
+  const showCounts = site.menu.counts !== false
+  const countOf = (c, n) => (showCounts && !c.hide_count ? <span className="cat-count">{n}</span> : null)
   const children = (id) => app.categories.filter((c) => c.parent_id === id)
   const links = (site.links || []).filter((l) => l.url && l.url !== '#')
 
@@ -222,7 +222,7 @@ function Drawer({ open, onClose }) {
               <a href="/archive" className="cat-link">
                 <i className="cat-icon fa-solid fa-layer-group" />
                 <span>전체 기록</span>
-                <span className="cat-count">{app.stats.posts || 0}</span>
+                {showCounts && <span className="cat-count">{app.stats.posts || 0}</span>}
               </a>
             )}
             {roots.map((c) => {
@@ -234,7 +234,7 @@ function Drawer({ open, onClose }) {
                     <i className={`cat-icon ${c.icon || 'fa-solid fa-folder'}`} />
                     <span>{c.name}</span>
                     {isRecent(c.latest) && <span className="new-badge">N</span>}
-                    <span className="cat-count">{c.count + kids.reduce((s, k) => s + k.count, 0)}</span>
+                    {countOf(c, c.count + kids.reduce((s, k) => s + k.count, 0))}
                   </a>
                   {kids.length > 0 && (
                     <>
@@ -253,7 +253,7 @@ function Drawer({ open, onClose }) {
                             <i className={`cat-icon ${k.icon || 'fa-regular fa-folder'}`} />
                             <span>{k.name}</span>
                             {isRecent(k.latest) && <span className="new-badge">N</span>}
-                            <span className="cat-count">{k.count}</span>
+                            {countOf(k, k.count)}
                           </a>
                         ))}
                       </div>
@@ -363,7 +363,7 @@ function Footer() {
 }
 
 /* One UI 인터넷 앱 느낌의 본문 창. 주소줄에 메뉴·검색·모드·글쓰기 버튼이 함께 들어가요. */
-function BrowserFrame({ path, showUrl, onMenu, children }) {
+function BrowserFrame({ on, path, showUrl, onMenu, children }) {
   const app = useApp()
   const url = `${window.location.host}${decodeURIComponent(path)}`
   async function copy() {
@@ -375,74 +375,93 @@ function BrowserFrame({ path, showUrl, onMenu, children }) {
     }
   }
   return (
-    <div className="browser-frame">
-      <div className={`browser-bar ${showUrl ? '' : 'no-url'}`}>
-        {onMenu ? (
-          <button type="button" className="browser-btn" onClick={onMenu} aria-label="메뉴 열기">
-            <i className="fa-solid fa-bars" />
-          </button>
-        ) : (
-          <a href="/" className="browser-btn" aria-label="홈">
-            <i className="fa-solid fa-house" />
+    <div className={on ? 'browser-frame' : 'frame-off'}>
+      {on && (
+        <div className={`browser-bar ${showUrl ? '' : 'no-url'}`}>
+          {onMenu ? (
+            <button type="button" className="browser-btn" onClick={onMenu} aria-label="메뉴 열기">
+              <i className="fa-solid fa-bars" />
+            </button>
+          ) : (
+            <a href="/" className="browser-btn" aria-label="홈">
+              <i className="fa-solid fa-house" />
+            </a>
+          )}
+          {showUrl && (
+            <button type="button" className="browser-btn back" onClick={() => window.history.back()} aria-label="뒤로" disabled={path === '/'}>
+              <i className="fa-solid fa-arrow-left" />
+            </button>
+          )}
+          {showUrl ? (
+            <button type="button" className="browser-url" onClick={copy} title="주소 복사">
+              <i className="fa-solid fa-lock" />
+              <span>{url}</span>
+            </button>
+          ) : (
+            <span className="browser-spacer" />
+          )}
+          <a href="/search" className="browser-btn" aria-label="검색">
+            <i className="fa-solid fa-magnifying-glass" />
           </a>
-        )}
-        {showUrl && (
-          <button type="button" className="browser-btn back" onClick={() => window.history.back()} aria-label="뒤로" disabled={path === '/'}>
-            <i className="fa-solid fa-arrow-left" />
-          </button>
-        )}
-        {showUrl ? (
-          <button type="button" className="browser-url" onClick={copy} title="주소 복사">
-            <i className="fa-solid fa-lock" />
-            <span>{url}</span>
-          </button>
-        ) : (
-          <span className="browser-spacer" />
-        )}
-        <a href="/search" className="browser-btn" aria-label="검색">
-          <i className="fa-solid fa-magnifying-glass" />
-        </a>
-        {app.theme.allowToggle !== false && (
-          <button type="button" className="browser-btn" onClick={app.toggleMode} aria-label={app.mode === 'dark' ? '라이트 모드로' : '다크 모드로'}>
-            <i className={`fa-solid ${app.mode === 'dark' ? 'fa-sun' : 'fa-moon'}`} />
-          </button>
-        )}
-        {app.admin && (
-          <a href="/write" className="browser-btn accent" aria-label="글쓰기">
-            <i className="fa-solid fa-pen" />
-          </a>
-        )}
-      </div>
-      <div className="browser-body">{children}</div>
+          {app.theme.allowToggle !== false && (
+            <button type="button" className="browser-btn" onClick={app.toggleMode} aria-label={app.mode === 'dark' ? '라이트 모드로' : '다크 모드로'}>
+              <i className={`fa-solid ${app.mode === 'dark' ? 'fa-sun' : 'fa-moon'}`} />
+            </button>
+          )}
+          {app.admin && (
+            <a href="/write" className="browser-btn accent" aria-label="글쓰기">
+              <i className="fa-solid fa-pen" />
+            </a>
+          )}
+        </div>
+      )}
+      <div className={on ? 'browser-body' : 'frame-off'}>{children}</div>
     </div>
   )
 }
 
 // 스크롤바 대신 쓰는 '맨 위로' 버튼. 조금 내려가면 창 오른쪽 아래에 나타나요. (휴대폰에서는 숨김)
-function ScrollTopButton() {
-  const [show, setShow] = useState(false)
+function ScrollButtons() {
+  const loc = useLocation()
+  const [up, setUp] = useState(false)
+  const [down, setDown] = useState(false)
   useEffect(() => {
-    const on = () => setShow(scrollTop() > 320)
+    const on = () => {
+      const el = scrollRoot()
+      const top = scrollTop()
+      const max = el ? el.scrollHeight - el.clientHeight : document.documentElement.scrollHeight - window.innerHeight
+      setUp(top > 320)
+      setDown(max - top > 320)
+    }
     on()
     // 사이트 배경 이미지를 쓸 때는 #root가 스크롤되므로, 캡처 단계로 모든 스크롤을 들어요.
     window.addEventListener('scroll', on, { capture: true, passive: true })
-    return () => window.removeEventListener('scroll', on, { capture: true })
-  }, [])
-  return (
-    <button
-      type="button"
-      className={`scroll-top-btn ${show ? 'show' : ''}`}
-      onClick={() => {
-        const el = scrollRoot()
-        const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-        ;(el || window).scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' })
-      }}
-      aria-label="맨 위로"
-      title="맨 위로"
-      tabIndex={show ? 0 : -1}
-      aria-hidden={!show}
-    >
-      <i className="fa-solid fa-arrow-up" />
+    window.addEventListener('resize', on)
+    // 글·사진이 나중에 불러와져 페이지가 길어져도 맞춰요.
+    const ro = new ResizeObserver(on)
+    const main = document.getElementById('main')
+    if (main) ro.observe(main)
+    return () => {
+      window.removeEventListener('scroll', on, { capture: true })
+      window.removeEventListener('resize', on)
+      ro.disconnect()
+    }
+  }, [loc.path])
+  const go = (where) => {
+    const el = scrollRoot()
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    const top = where === 'top' ? 0 : el ? el.scrollHeight : document.documentElement.scrollHeight
+    ;(el || window).scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' })
+  }
+  const Btn = ({ show, where, icon, label }) => (
+    <button type="button" className={`scroll-top-btn ${show ? 'show' : ''}`} onClick={() => go(where)} aria-label={label} title={label} tabIndex={show ? 0 : -1} aria-hidden={!show}>
+      <i className={icon} />
     </button>
+  )
+  return (
+    <div className={`scroll-btns ${up || down ? 'show' : ''}`}>
+      <Btn show={up} where="top" icon="fa-solid fa-arrow-up" label="맨 위로" />
+      <Btn show={down} where="bottom" icon="fa-solid fa-arrow-down" label="맨 아래로" />
+    </div>
   )
 }
